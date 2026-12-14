@@ -118,6 +118,9 @@ GNU-style long options work too: --update, --version 0.1.0, --format msi, --dry-
 
 Environment:
   GITHUB_TOKEN              Optional token for GitHub API calls (rate limits)
+  ATPAGE_INSECURE_SKIP_CHECKSUM=1
+                            Install even without a published SHA-256 digest
+                            (not recommended; set GITHUB_TOKEN if the API is rate-limited)
 
 Examples:
   irm $AtpRawUrl | iex
@@ -219,11 +222,13 @@ function Test-Admin {
   return (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-# Prints -1, 0 or 1 comparing X.Y.Z[-N] versions (a pre-release sorts before its release).
+# Prints -1, 0 or 1 comparing X.Y.Z[.R][-N] versions (a pre-release sorts before its release).
 function Compare-AppVersion([string]$A, [string]$B) {
   $pa = $A.Split('-', 2); $pb = $B.Split('-', 2)
   $va = [version]($pa[0]); $vb = [version]($pb[0])
-  $c = $va.CompareTo($vb)
+  $na = New-Object Version $va.Major, $va.Minor, ([math]::Max(0, $va.Build)), ([math]::Max(0, $va.Revision))
+  $nb = New-Object Version $vb.Major, $vb.Minor, ([math]::Max(0, $vb.Build)), ([math]::Max(0, $vb.Revision))
+  $c = $na.CompareTo($nb)
   if ($c -ne 0) { return [math]::Sign($c) }
   $ra = if ($pa.Count -gt 1) { [int]$pa[1] } else { $null }
   $rb = if ($pb.Count -gt 1) { [int]$pb[1] } else { $null }
@@ -233,7 +238,7 @@ function Compare-AppVersion([string]$A, [string]$B) {
   return [math]::Sign($ra.CompareTo($rb))
 }
 
-function Test-KnownVersion([string]$V) { return ($V -match '^\d+\.\d+\.\d+(-\d+)?$') }
+function Test-KnownVersion([string]$V) { return ($V -match '^\d+\.\d+\.\d+(\.\d+)?(-\d+)?$') }
 
 function Get-NativeArch {
   $a = $null
@@ -268,10 +273,13 @@ function Remove-TempDir {
 # Network
 # ---------------------------------------------------------------------------
 
+# TLS 1.2 or newer only (Windows PowerShell 5.1 may default to older protocols).
 function Initialize-Network {
   try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-  } catch {}
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+  } catch {
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+  }
 }
 
 function Get-HttpStatus($ErrorRecord) {
@@ -316,8 +324,11 @@ function Get-ReleaseInfo([string]$V) {
     return Invoke-GitHubApi "/releases/tags/v$V"
   } catch {
     if ((Get-HttpStatus $_) -eq 404) { throw "atpage $V is not published (see -List)" }
-    Write-Warn "could not read release metadata from the GitHub API ($($_.Exception.Message)); checksum verification is skipped"
-    return $null
+    if ($env:ATPAGE_INSECURE_SKIP_CHECKSUM -eq '1') {
+      Write-Warn "could not read release metadata from the GitHub API ($($_.Exception.Message)); installing WITHOUT checksum verification (ATPAGE_INSECURE_SKIP_CHECKSUM=1)"
+      return $null
+    }
+    throw "could not read release metadata from the GitHub API ($($_.Exception.Message)), so the download cannot be verified; set GITHUB_TOKEN if the API is rate-limited, and try again"
   }
 }
 
@@ -337,6 +348,12 @@ function Select-Asset($Release, [string]$Fmt, [string]$V) {
 }
 
 function Save-Asset($Asset) {
+  # The name and URL come from the API: a plain file name, from this repo's release downloads only.
+  if ([string]$Asset.name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "unexpected asset name '$($Asset.name)'" }
+  $prefix = "$AtpGhUrl/releases/download/"
+  if (-not ([string]$Asset.browser_download_url).StartsWith($prefix, [StringComparison]::Ordinal)) {
+    throw "unexpected download URL '$($Asset.browser_download_url)'"
+  }
   $dir = New-TempDir
   $out = Join-Path $dir $Asset.name
   Write-Step "downloading $($Asset.name)"
@@ -354,9 +371,13 @@ function Save-Asset($Asset) {
       throw "checksum mismatch for $($Asset.name) (expected $expected, got $actual); the download is corrupted or was tampered with"
     }
     Write-Ok "checksum verified (sha256 $actual)"
+  } elseif ($env:ATPAGE_INSECURE_SKIP_CHECKSUM -eq '1') {
+    Write-Warn "no published checksum for $($Asset.name); installing WITHOUT verification (ATPAGE_INSECURE_SKIP_CHECKSUM=1)"
   } else {
-    Write-Warn "no published checksum for $($Asset.name); skipping verification"
+    Remove-Item -Force $out -ErrorAction SilentlyContinue
+    throw "no published checksum for $($Asset.name), so it cannot be verified (set ATPAGE_INSECURE_SKIP_CHECKSUM=1 to install anyway)"
   }
+  # Only a verified (or explicitly unverified) download loses its downloaded-from-the-internet mark.
   try { Unblock-File -Path $out } catch {}
   return $out
 }
@@ -410,7 +431,9 @@ function Get-Installs {
       }
       if (-not $location -and $exe) { $location = Split-Path -Parent $exe }
 
-      $version = "$(Get-PropertyValue $p 'DisplayVersion')"
+      $version = "$(Get-PropertyValue $p 'DisplayVersion')".Trim()
+      # WiX / MSI stores 4-part versions (X.Y.Z.0) for 3-part semver releases.
+      if ($version -match '^(\d+\.\d+\.\d+)\.0$') { $version = $Matches[1] }
       if (-not $version) { $version = 'unknown' }
       $found += [pscustomobject]@{
         Format          = if ($isMsi) { 'msi' } else { 'exe' }
@@ -502,7 +525,8 @@ function Install-Exe([string]$File) {
 }
 
 function Install-Msi([string]$File, [string]$Mode) {
-  $log = Join-Path $env:TEMP 'atpage-msi-install.log'
+  # A fresh, unguessable name: elevated msiexec must not write through a planted link.
+  $log = Join-Path $env:TEMP ('atpage-msi-' + [Guid]::NewGuid().ToString('N') + '.log')
   $extra = if ($Mode -eq 'reinstall') { ' REINSTALL=ALL REINSTALLMODE=vamus' } else { '' }
   Write-Step 'running the MSI installer (silent)'
   $proc = Start-Elevated 'msiexec.exe' "/i `"$File`" /qn /norestart$extra /l*v `"$log`"" $true
@@ -528,6 +552,11 @@ function Uninstall-Entry($Inst) {
   Write-Step "uninstalling atpage $($Inst.Version) ($($Inst.Format), $($Inst.Location))"
   if ($Opt.DryRun) { return }
   if ($Inst.Format -eq 'msi') {
+    # The product code is a registry key name: only a GUID from a per-machine entry (HKLM)
+    # reaches the elevated msiexec command line.
+    if ($Inst.Scope -ne 'machine' -or $Inst.ProductCode -notmatch '^\{[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}$') {
+      throw "refusing to uninstall: unexpected MSI registration '$($Inst.ProductCode)' ($($Inst.Scope))"
+    }
     $proc = Start-Elevated 'msiexec.exe' "/x $($Inst.ProductCode) /qn /norestart" $true
     if ($proc.ExitCode -notin @(0, 1605, 3010)) { throw "msiexec /x failed (exit code $($proc.ExitCode))" }
     return

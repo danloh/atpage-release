@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/danloh/atpage-release/main/install.
 irm https://raw.githubusercontent.com/danloh/atpage-release/main/install.ps1 | iex
 ```
 
-The script picks the right build for your system and CPU (x64 or ARM64). Before installing, it checks the download against the SHA-256 checksum GitHub publishes for it.
+The script picks the right build for your system and CPU (x64 or ARM64). Before installing, it checks the download against the SHA-256 checksum GitHub publishes for it, and stops if it cannot (no published checksum, or the GitHub API unreachable).
 
 | System | What gets installed | Where |
 |---|---|---|
@@ -77,7 +77,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Help
 | `--force` | `-Force` | Reinstall the same version, or allow a downgrade. |
 | `--dry-run` | `-DryRun` | Show what would happen without changing anything. |
 
-The GitHub API is used to read checksums and version lists. If you hit its rate limit, set `GITHUB_TOKEN` to any GitHub token.
+The GitHub API is used to read checksums and version lists. If you hit its rate limit, set `GITHUB_TOKEN` to any GitHub token (the scripts never put it on a command line). Only if a checksum truly cannot be had, `ATPAGE_INSECURE_SKIP_CHECKSUM=1` installs without verification; this is not recommended.
 
 ## Troubleshooting
 

@@ -101,6 +101,9 @@ Options:
 
 Environment:
   GITHUB_TOKEN              Optional token for GitHub API calls (rate limits)
+  ATPAGE_INSECURE_SKIP_CHECKSUM=1
+                            Install even without a published SHA-256 digest
+                            (not recommended; set GITHUB_TOKEN if the API is rate-limited)
   NO_COLOR                  Disable colored output
 
 Examples:
@@ -179,8 +182,7 @@ cleanup() {
 make_tmp() {
   [ -n "$TMP_DIR" ] && return 0
   TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t atpage)
-  # Readable by apt's sandbox user when it installs a local .deb.
-  chmod 755 "$TMP_DIR"
+  chmod 700 "$TMP_DIR"
   REL_JSON="$TMP_DIR/release.json"
 }
 
@@ -231,21 +233,32 @@ require_fetcher() {
   has curl || has wget || die "curl or wget is required"
 }
 
-# GitHub REST API call (path relative to the repo) -> stdout.
+# HTTPS only, TLS 1.2 or newer, also across redirects.
+CURL_TLS="--proto =https --proto-redir =https --tlsv1.2"
+WGET_TLS="--https-only --secure-protocol=TLSv1_2"
+
+# GitHub REST API call (path relative to the repo) -> stdout. The token never
+# appears on a command line (other users can list processes): curl reads the
+# header from stdin, wget from a private config file.
 api_get() {
   if has curl; then
     if [ -n "${GITHUB_TOKEN:-}" ]; then
-      curl -fsSL --retry 2 --connect-timeout 15 -H "Accept: application/vnd.github+json" \
-        -H "Authorization: Bearer $GITHUB_TOKEN" "$API_URL$1"
+      printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN" |
+        curl $CURL_TLS -fsSL --retry 2 --connect-timeout 15 -H "Accept: application/vnd.github+json" -H @- "$API_URL$1"
     else
-      curl -fsSL --retry 2 --connect-timeout 15 -H "Accept: application/vnd.github+json" "$API_URL$1"
+      curl $CURL_TLS -fsSL --retry 2 --connect-timeout 15 -H "Accept: application/vnd.github+json" "$API_URL$1"
     fi
   else
     if [ -n "${GITHUB_TOKEN:-}" ]; then
-      wget -qO- --header="Accept: application/vnd.github+json" \
-        --header="Authorization: Bearer $GITHUB_TOKEN" "$API_URL$1"
+      make_tmp
+      rc="$TMP_DIR/wgetrc"
+      (umask 077 && printf 'header = Authorization: Bearer %s\n' "$GITHUB_TOKEN" >"$rc")
+      wget $WGET_TLS --config="$rc" -qO- --header="Accept: application/vnd.github+json" "$API_URL$1"
+      status=$?
+      rm -f "$rc"
+      return $status
     else
-      wget -qO- --header="Accept: application/vnd.github+json" "$API_URL$1"
+      wget $WGET_TLS -qO- --header="Accept: application/vnd.github+json" "$API_URL$1"
     fi
   fi
 }
@@ -253,12 +266,12 @@ api_get() {
 download() {
   if has curl; then
     if [ -t 2 ]; then
-      curl -fL --retry 3 --connect-timeout 15 --progress-bar -o "$2" "$1"
+      curl $CURL_TLS -fL --retry 3 --connect-timeout 15 --progress-bar -o "$2" "$1"
     else
-      curl -fsSL --retry 3 --connect-timeout 15 -o "$2" "$1"
+      curl $CURL_TLS -fsSL --retry 3 --connect-timeout 15 -o "$2" "$1"
     fi
   else
-    wget -q -O "$2" "$1"
+    wget $WGET_TLS -q -O "$2" "$1"
   fi
 }
 
@@ -266,7 +279,7 @@ download() {
 latest_version() {
   tag=""
   if has curl; then
-    url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout 15 "$GH_URL/releases/latest" 2>/dev/null) || url=""
+    url=$(curl $CURL_TLS -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout 15 "$GH_URL/releases/latest" 2>/dev/null) || url=""
     case $url in */releases/tag/*) tag=${url##*/releases/tag/} ;; esac
   fi
   if [ -z "$tag" ]; then
@@ -285,16 +298,71 @@ fetch_release_json() {
   make_tmp
   if ! api_get "/releases/tags/v$1" >"$REL_JSON" 2>/dev/null; then
     : >"$REL_JSON"
-    warn "could not read release metadata from the GitHub API (rate limit?); checksum verification is skipped"
+    if [ "${ATPAGE_INSECURE_SKIP_CHECKSUM:-}" = 1 ]; then
+      warn "could not read release metadata from the GitHub API; installing WITHOUT checksum verification (ATPAGE_INSECURE_SKIP_CHECKSUM=1)"
+    else
+      die "could not read release metadata from the GitHub API, so the download cannot be verified; set GITHUB_TOKEN if the API is rate-limited, and try again"
+    fi
   fi
 }
 
 # Picks the release asset whose name ends with the suffix.
 asset_by_suffix() {
   [ -s "$REL_JSON" ] || return 1
-  name=$(grep -o '"browser_download_url": *"[^"]*"' "$REL_JSON" | sed 's/.*\/\([^/"]*\)"$/\1/' |
-    awk -v s="$1" 'length($0) >= length(s) && substr($0, length($0) - length(s) + 1) == s { print; exit }')
-  [ -n "$name" ] && printf '%s\n' "$name"
+  name=$(tr -d '\r\n' <"$REL_JSON" | awk -v s="$1" '{
+    gsub(/" *: *"/, "\":\"")
+    pos = index($0, "\"assets\":")
+    str = pos ? substr($0, pos) : $0
+    k = split(str, parts, /"browser_download_url"/)
+    for (i = 1; i < k; i++) {
+      chunk = parts[i]
+      while (match(chunk, /"name":"[^"]*"/)) {
+        n = substr(chunk, RSTART + 8, RLENGTH - 9)
+        if (length(n) >= length(s) && substr(n, length(n) - length(s) + 1) == s) {
+          print n; exit
+        }
+        chunk = substr(chunk, RSTART + RLENGTH)
+      }
+    }
+  }')
+  # A plain file name only (it becomes a path and part of a URL).
+  case $name in '' | .* | *[!A-Za-z0-9._~-]*) return 1 ;; esac
+  printf '%s\n' "$name"
+}
+
+# Download URL GitHub recorded for an asset (falls back to the canonical release URL).
+asset_url() {
+  name=$1; version=$2
+  url=""
+  if [ -s "$REL_JSON" ]; then
+    url=$(tr -d '\r\n' <"$REL_JSON" | awk -v n="$name" '{
+      gsub(/" *: *"/, "\":\"")
+      pos = index($0, "\"assets\":")
+      str = pos ? substr($0, pos) : $0
+      k = split(str, parts, /"browser_download_url":"/)
+      for (i = 1; i < k; i++) {
+        if (index(parts[i], "\"name\":\"" n "\"")) {
+          rest = parts[i + 1]
+          q = index(rest, "\"")
+          if (q > 1) {
+            print substr(rest, 1, q - 1)
+            exit
+          }
+        }
+      }
+    }')
+  fi
+  case $url in
+    "$GH_URL/releases/download/"*)
+      case $url in *[[:space:][:cntrl:]]* | *..*) url="" ;; esac ;;
+    *) url="" ;;
+  esac
+  if [ -n "$url" ]; then
+    printf '%s\n' "$url"
+  else
+    encoded=$(printf '%s' "$name" | sed 's/~/%7E/g')
+    printf '%s\n' "$GH_URL/releases/download/v$version/$encoded"
+  fi
 }
 
 # SHA-256 digest GitHub recorded for an asset (empty when unknown).
@@ -302,7 +370,9 @@ asset_digest() {
   [ -s "$REL_JSON" ] || return 0
   tr -d '\r\n' <"$REL_JSON" | awk -v n="$1" '{
     gsub(/" *: *"/, "\":\"")
-    k = split($0, parts, /"browser_download_url"/)
+    pos = index($0, "\"assets\":")
+    str = pos ? substr($0, pos) : $0
+    k = split(str, parts, /"browser_download_url"/)
     for (i = 1; i < k; i++) {
       if (index(parts[i], "\"name\":\"" n "\"") && match(parts[i], /"digest":"sha256:[0-9a-f]+"/)) {
         d = substr(parts[i], RSTART, RLENGTH); sub(/^.*sha256:/, "", d); sub(/"$/, "", d)
@@ -314,11 +384,12 @@ asset_digest() {
 
 verify_download() {
   expected=$(asset_digest "$2")
-  if [ -z "$expected" ]; then
-    warn "no published checksum for $2; skipping verification"
+  if [ "${ATPAGE_INSECURE_SKIP_CHECKSUM:-}" = 1 ] && [ -z "$expected" ]; then
+    warn "no published checksum for $2; installing WITHOUT verification (ATPAGE_INSECURE_SKIP_CHECKSUM=1)"
     return 0
   fi
-  actual=$(sha256_of "$1") || { warn "no sha256 tool found; skipping verification"; return 0; }
+  [ -n "$expected" ] || { rm -f "$1"; die "no published checksum for $2, so it cannot be verified (set ATPAGE_INSECURE_SKIP_CHECKSUM=1 to install anyway)"; }
+  actual=$(sha256_of "$1") || { rm -f "$1"; die "no sha256 tool found (sha256sum, shasum or openssl), so $2 cannot be verified"; }
   [ "$actual" = "$expected" ] || die "checksum mismatch for $2 (expected $expected, got $actual); the download is corrupted or was tampered with"
   ok "checksum verified (sha256 $actual)"
 }
@@ -368,7 +439,9 @@ asset_suffix() {
 
 asset_fallback_name() {
   case $1 in
-    rpm) echo "$PKG_NAME-$2-1$(asset_suffix rpm)" ;;
+    rpm)
+      rpm_ver=$(printf '%s' "$2" | sed 's/-/~/g')
+      echo "$PKG_NAME-$rpm_ver-1$(asset_suffix rpm)" ;;
     *) echo "${APP_NAME}_$2$(asset_suffix "$1")" ;;
   esac
 }
@@ -512,8 +585,54 @@ refresh_desktop_db() {
 # breaks browser sign-in.
 handler_file() { printf '%s\n' "$APPS_DIR/$BIN_NAME-handler.desktop"; }
 
+# Extracts the executable path from a .desktop file's Exec= entry, handling
+# quoted paths with spaces and Desktop Entry string/Exec escaping.
+desktop_exec_bin() {
+  awk '
+    /^Exec=/ {
+      s = substr($0, 6)
+      sub(/^[ \t]+/, "", s)
+      if (substr(s, 1, 1) == "\"") {
+        # Desktop Entry string-value unescaping first, then Exec quoted arg unescaping.
+        u = ""
+        for (i = 1; i <= length(s); i++) {
+          c = substr(s, i, 1)
+          if (c == "\\" && i < length(s)) {
+            nxt = substr(s, i + 1, 1)
+            if (nxt == "\\") { u = u "\\"; i++ }
+            else if (nxt == "s") { u = u " "; i++ }
+            else if (nxt == "t") { u = u "\t"; i++ }
+            else { u = u c }
+          } else {
+            u = u c
+          }
+        }
+        out = ""
+        for (i = 2; i <= length(u); i++) {
+          c = substr(u, i, 1)
+          if (c == "\\" && i < length(u)) {
+            i++
+            out = out substr(u, i, 1)
+          } else if (c == "\"") {
+            break
+          } else {
+            out = out c
+          }
+        }
+        gsub(/%%/, "%", out)
+        print out
+      } else {
+        sub(/[ \t].*$/, "", s)
+        gsub(/%%/, "%", s)
+        print s
+      }
+      exit
+    }
+  ' "$1" 2>/dev/null
+}
+
 handler_exec() {
-  sed -n 's/^Exec="\{0,1\}\([^"]*\)"\{0,1\}.*%u.*$/\1/p' "$1" 2>/dev/null | head -n 1 | sed 's/ *$//'
+  desktop_exec_bin "$1"
 }
 
 clean_stale_handler() {
@@ -542,8 +661,16 @@ remove_scheme_defaults() {
     if [ "$DRY_RUN" = 1 ]; then
       run "remove x-scheme-handler/$SCHEME from $f"
     else
-      grep -v "^x-scheme-handler/$SCHEME=" "$f" >"$f.atpage-tmp" || true
-      mv -f "$f.atpage-tmp" "$f"
+      tmp=$(mktemp "$(dirname "$f")/.mimeapps.XXXXXX") || { warn "could not create temp file for $f"; continue; }
+      rc=0
+      grep -v "^x-scheme-handler/$SCHEME=" "$f" >"$tmp" || rc=$?
+      # POSIX grep exits 0 when lines remain, 1 when none remain, >=2 on error.
+      if [ "$rc" -le 1 ]; then
+        mv -f "$tmp" "$f"
+      else
+        rm -f "$tmp"
+        warn "could not update $f (leaving it unchanged)"
+      fi
     fi
   done
 }
@@ -570,11 +697,21 @@ fuse_hint() {
 # install_deb <file> <mode: install|reinstall|downgrade>
 install_deb() {
   if has apt-get; then
+    # apt's _apt sandbox user needs search access to the local .deb; stage only
+    # the verified package in its own world-readable dir so TMP_DIR stays 0700.
+    deb_dir=$(mktemp -d 2>/dev/null || mktemp -d -t atpage-deb)
+    chmod 755 "$deb_dir"
+    deb_copy="$deb_dir/$(basename "$1")"
+    cp "$1" "$deb_copy"
+    chmod 644 "$deb_copy"
+    rc=0
     case $2 in
-      reinstall) as_root apt-get install -y --reinstall "$1" ;;
-      downgrade) as_root apt-get install -y --allow-downgrades "$1" ;;
-      *) as_root apt-get install -y "$1" ;;
+      reinstall) as_root apt-get install -y --reinstall "$deb_copy" || rc=$? ;;
+      downgrade) as_root apt-get install -y --allow-downgrades "$deb_copy" || rc=$? ;;
+      *) as_root apt-get install -y "$deb_copy" || rc=$? ;;
     esac
+    rm -rf "$deb_dir"
+    return "$rc"
   else
     as_root dpkg -i "$1" || die "dpkg could not install the package (missing dependencies: libwebkit2gtk-4.1-0, libgtk-3-0)"
   fi
@@ -635,12 +772,18 @@ install_appimage() {
   if [ "$DRY_RUN" = 1 ]; then
     run "write $desktop"
   else
+    case $AI_FILE in
+      *[[:cntrl:]]*) die "install path contains control characters: cannot write $desktop" ;;
+    esac
+    # Desktop Entry Spec: inside "..." in Exec=, escape \, ", `, $ (doubled for
+    # string-value unescaping) and % as %%.
+    ai_exec=$(printf '%s' "$AI_FILE" | sed 's/\\/\\\\\\\\/g; s/"/\\\\"/g; s/`/\\\\`/g; s/\$/\\\\$/g; s/%/%%/g')
     cat >"$desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=$APP_NAME
 Comment=AT Protocol client
-Exec="$AI_FILE" %u
+Exec="$ai_exec" %u
 Icon=$BIN_NAME
 Terminal=false
 Categories=Network;
@@ -721,16 +864,19 @@ install_mac() {
   if [ ! -d "$dir" ]; then
     case $dir in "$HOME"/*) run mkdir -p "$dir" ;; *) as_root mkdir -p "$dir" ;; esac
   fi
-  backup=""
+  backup_dir=""
   if [ -d "$dest" ]; then
-    backup="$dir/.$APP_NAME.app.old.$$"
-    in_dir "$dir" mv "$dest" "$backup"
+    backup_dir=$(in_dir "$dir" mktemp -d "$dir/.$APP_NAME.old.XXXXXX") || die "could not create backup directory in $dir"
+    in_dir "$dir" mv "$dest" "$backup_dir/$APP_NAME.app"
   fi
   if ! in_dir "$dir" ditto "$stage/$APP_NAME.app" "$dest"; then
-    [ -n "$backup" ] && in_dir "$dir" mv "$backup" "$dest"
+    if [ -n "$backup_dir" ]; then
+      in_dir "$dir" mv "$backup_dir/$APP_NAME.app" "$dest"
+      in_dir "$dir" rmdir "$backup_dir" 2>/dev/null || true
+    fi
     die "could not install to $dest"
   fi
-  [ -n "$backup" ] && in_dir "$dir" rm -rf "$backup"
+  [ -n "$backup_dir" ] && in_dir "$dir" rm -rf "$backup_dir"
   mac_register "$dest"
   INSTALLED_PATH=$dest
 }
@@ -794,7 +940,7 @@ install_version() {
   fetch_release_json "$version"
   suffix=$(asset_suffix "$fmt")
   name=$(asset_by_suffix "$suffix") || name=$(asset_fallback_name "$fmt" "$version")
-  url="$GH_URL/releases/download/v$version/$name"
+  url=$(asset_url "$name" "$version")
 
   info "atpage $version ($fmt, $OS $ARCH) — $mode"
   if [ "$DRY_RUN" = 1 ]; then
@@ -1080,7 +1226,7 @@ action_troubleshoot() {
         done
         if [ -z "$hpath" ]; then chk_fail "handler $handler does not exist (run --repair)"
         else
-          exe=$(sed -n 's/^Exec=//p' "$hpath" | head -n 1 | sed 's/^"\([^"]*\)".*/\1/; s/ .*//')
+          exe=$(desktop_exec_bin "$hpath")
           case $exe in /*) ;; *) exe=$(command -v "$exe" 2>/dev/null || echo "$exe") ;; esac
           if [ -e "$exe" ]; then chk_ok "$handler -> $exe"; else chk_fail "$handler points to missing $exe (run --repair)"; fi
         fi
@@ -1169,6 +1315,9 @@ parse_args() {
   [ "$VERSION_REQ" = latest ] || [ "$VERSION_REQ" = "" ] || VERSION_REQ=$(normalize_version "$VERSION_REQ")
   [ -n "$VERSION_REQ" ] || VERSION_REQ=latest
   if [ -n "$INSTALL_DIR" ]; then
+    case $INSTALL_DIR in
+      *[[:cntrl:]]*) die "invalid --install-dir: control characters are not allowed" ;;
+    esac
     case $INSTALL_DIR in /*) ;; *) INSTALL_DIR="$(pwd)/$INSTALL_DIR" ;; esac
     INSTALL_DIR=${INSTALL_DIR%/}
   fi
